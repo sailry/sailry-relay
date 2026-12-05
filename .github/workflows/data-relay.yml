@@ -39,10 +39,15 @@ jobs:
         with:
           go-version-file: data-relay/go.mod
           cache-dependency-path: data-relay/go.sum
-      - name: Go tests
+      - name: Go format, vet and tests
         run: |
+          set -euo pipefail
           unset GOROOT
+          files=$(git ls-files -z 'data-relay/*.go' | xargs -0 gofmt -l)
+          test -z "$files" || { printf 'gofmt differs:\n%s\n' "$files" >&2; exit 1; }
+          go -C data-relay vet -mod=readonly ./...
           go -C data-relay test -mod=readonly ./...
+          CGO_ENABLED=1 go -C data-relay test -race -mod=readonly ./...
       - name: Package and check binaries
         env:
           ARCH: ${{ matrix.arch }}

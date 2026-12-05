@@ -9,7 +9,7 @@ it("exchanges and cancels an opaque ticket through the local EdgeOne handler", a
   });
   try {
     expect(await (await fetch(new URL("/healthz", service.ready))).json()).toEqual({ ok: true });
-    const publication = { request_id: requestId(), ticket: "opaque-edgeone-fixture" };
+    const publication = { request_id: requestId(), ticket: JSON.stringify({ role: "remote", token: "opaque-edgeone-fixture" }) };
     const published = await send("/v1/codes", publication);
     expect(published.status).toBe(201);
     const pin = await published.json() as { code: string; cancel_token: string; expires_at_ms: number };

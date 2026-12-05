@@ -32,7 +32,7 @@ describe("real workerd and durable SQLite", () => {
   }
 
   it("concurrent claim survives process restart", async () => {
-    const publication = { request_id: randomToken(), ticket: "iroh-opaque-fixture" };
+    const publication = { request_id: randomToken(), ticket: JSON.stringify({ role: "executor", token: "opaque-worker-fixture" }) };
     const created = await post("/v1/codes", publication);
     expect(created.status).toBe(201);
     const { code, expires_at_ms } = await created.json() as { code: string; expires_at_ms: number };
