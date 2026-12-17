@@ -11,9 +11,10 @@ Path: services/pairing-relay
 License: Apache-2.0
 
 Changed in this repository:
-- src/exchange.ts: the rate limiter takes the source slot before the global
-  slot and refuses on a read once the global budget is spent. Upstream takes
-  the global slot first, so one source could spend the global budget.
-- test/exchange.test.ts: tests for that limiter.
-- README.md: the rate-limit paragraph describes it and its remaining window.
-Every other file is unchanged.
+- src/exchange.ts: reserve per-source slots for failed or pending PIN attempts.
+  Successful claims release slots and exact retries share reservations.
+- src/http.ts: report the remaining rate window in Retry-After.
+- src/edgeone.ts: handle requests already parsed by the platform.
+- test/exchange.test.ts, test/worker.test.ts and test/diagnostics.test.ts:
+  verify rate limits, retries and platform request handling.
+- README.md: document pairing limits and retry behavior.

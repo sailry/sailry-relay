@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Bounded body reading adapted from sailry-code 67ae9fa0; see ../NOTICE.
-import { MAX_BODY_BYTES, action, type Action, type Result } from "./contract";
+import { MAX_BODY_BYTES, TTL_MS, action, type Action, type Result } from "./contract";
 import { capacity, report } from "./diagnostics";
 
 export interface Exchange {
@@ -15,8 +15,14 @@ export async function handle(request: Request, registry: Exchange, source: strin
   try {
     const body = JSON.parse(await readBody(request));
     stage = "exchange";
-    const result = await registry.execute(kind, body, source, now ?? Date.now());
+    const started = now ?? Date.now();
+    const result = await registry.execute(kind, body, source, started);
     if (result.status === 503 && result.body && "error" in result.body && result.body.error === "capacity") capacity();
+    if (result.status === 429) {
+      const reset = started - started % TTL_MS + TTL_MS;
+      const seconds = Math.max(1, Math.ceil((reset - (now ?? Date.now())) / 1000));
+      return json(429, result.body, seconds);
+    }
     return response(result);
   } catch (error) {
     if (error instanceof BodyError) return json(error.status, { error: "invalid_body" });
@@ -54,8 +60,8 @@ export async function readBody(request: Request): Promise<string> {
 }
 
 export function response(result: Result): Response { return json(result.status, result.body); }
-export function json(status: number, body?: object): Response {
+export function json(status: number, body?: object, retryAfter = 60): Response {
   const headers = new Headers({ "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
-  if (status === 429 || status === 503) headers.set("Retry-After", "60");
+  if (status === 429 || status === 503) headers.set("Retry-After", String(retryAfter));
   return new Response(status === 204 ? null : JSON.stringify(body), { status, headers });
 }

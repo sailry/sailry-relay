@@ -1,6 +1,6 @@
 import { BlobObjects } from "./blob";
 import { cleanup } from "./cleanup";
-import { generation, TTL_MS } from "./contract";
+import { generation, MAX_BODY_BYTES, TTL_MS } from "./contract";
 import { Exchange } from "./exchange";
 import { handle, json } from "./http";
 import { report } from "./diagnostics";
@@ -36,7 +36,26 @@ export async function serve(context: Context, objects: ManagedObjects): Promise<
     // EdgeOne's Node wrapper shadows `body` with its own parsed value; a copy
     // restores the standard stream that bounded body reading requires.
     stage = "request";
-    return await handle(new Request(request), new Exchange(objects), context.clientIp ?? "unknown");
+    const exchange = new Exchange(objects);
+    const source = context.clientIp ?? "unknown";
+    let input: Request;
+    try {
+      input = new Request(request);
+    } catch (error) {
+      // Some invocations have already consumed the stream while parsing JSON.
+      // Never attempt a second read. Reapply byte limits and schema validation.
+      if (!(error instanceof TypeError) || request.method !== "POST") throw error;
+      const parsed: unknown = Object.getOwnPropertyDescriptor(request, "body")?.value;
+      if (!parsed || (typeof parsed !== "string" && Object.getPrototypeOf(parsed) !== Object.prototype)) {
+        if (request.bodyUsed || request.body?.locked) return json(400, { error: "invalid_body" });
+        throw error;
+      }
+      if (Number(request.headers.get("Content-Length")) > MAX_BODY_BYTES) return json(413, { error: "invalid_body" });
+      const text = typeof parsed === "string" ? parsed : JSON.stringify(parsed);
+      if (text.length > MAX_BODY_BYTES) return json(413, { error: "invalid_body" });
+      input = new Request(request.url, { method: request.method, body: text });
+    }
+    return await handle(input, exchange, source);
   } catch (error) { report(stage, error); return json(503, { error: "unavailable" }); }
 }
 

@@ -146,6 +146,12 @@ describe("failure boundaries", () => {
     expect(output).not.toHaveBeenCalled();
   });
 
+  it.each([[0, "60"], [57_000, "3"], [59_999, "1"]])("reports the remaining rate window at %i ms", async (offset, seconds) => {
+    const response = await handle(post(), { execute: () => ({ status: 429, body: { error: "rate_limited" } }) }, "source", TTL_MS + offset);
+    expect(response.status).toBe(429);
+    expect(response.headers.get("retry-after")).toBe(seconds);
+  });
+
   it("distinguishes capacity from unexpected failures", async () => {
     const output = vi.spyOn(console, "error").mockImplementation(() => {});
     const response = await handle(post(), { execute: () => ({ status: 503, body: { error: "capacity" } }) }, "source");

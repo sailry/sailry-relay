@@ -59,7 +59,7 @@ describe("real workerd and durable SQLite", () => {
 
   it("rate limits survive restart", async () => {
     const source = "198.51.100.1";
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 10; i++) {
       expect((await post("/v1/codes/redeem", { request_id: randomToken(), code: "999999" }, source)).status).toBe(404);
     }
     await worker.dispose();

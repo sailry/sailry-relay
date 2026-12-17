@@ -167,30 +167,65 @@ describe.each(["SQLite", "Blob contract"])("shared exchange: %s", backend => {
     await publish(exchange, NOW + TTL_MS * 2);
   });
 
-  it("source limits survive reconstruction", async () => {
+  function miss() { return { request_id: requestId(NOW), code: "999999" }; }
+
+  it("allows normal traffic beyond the former global and source caps", async () => {
+    let sequence = 0;
+    const { exchange } = setup(limits, () => String(++sequence * 3));
+    for (let index = 0; index < 125; index++) {
+      const { request, value } = await publish(exchange);
+      expect((await exchange.execute("publish", request, "host", NOW)).body).toEqual(value);
+      const claim = { code: value.code, request_id: requestId(NOW) };
+      for (let i = 0; i < 2; i++)
+        expect((await exchange.execute("redeem", claim, "shared", NOW)).status).toBe(200);
+      expect((await exchange.execute("cancel", { code: value.code, cancel_token: value.cancel_token }, "host", NOW)).status).toBe(204);
+    }
+    for (let i = 0; i < 10; i++) expect((await exchange.execute("redeem", miss(), "shared", NOW)).status).toBe(404);
+    expect((await exchange.execute("redeem", miss(), "shared", NOW)).status).toBe(429);
+  });
+
+  it("deduplicates retries but counts changed PINs even with the same request ID", async () => {
+    const { exchange } = setup();
+    const body = miss();
+    for (let i = 0; i < 30; i++) expect((await exchange.execute("redeem", body, "client", NOW)).status).toBe(404);
+    for (let i = 1; i < 10; i++)
+      expect((await exchange.execute("redeem", { ...body, code: String(100000 + i) }, "client", NOW)).status).toBe(404);
+    expect((await exchange.execute("redeem", { ...body, code: "123456" }, "client", NOW)).status).toBe(429);
+  });
+
+  it("protects new guesses after restart without blocking a winning retry or other actions", async () => {
     const { exchange, store } = setup();
-    const body = { request_id: requestId(NOW), code: "999999" };
-    for (let index = 0; index < 5; index++) expect((await exchange.execute("redeem", body, "client", NOW)).status).toBe(404);
-    expect((await new Exchange(store, limits, undefined, () => 0).execute("redeem", body, "client", NOW)).status).toBe(429);
+    const { value } = await publish(exchange);
+    const winner = { code: value.code, request_id: requestId(NOW) };
+    expect((await exchange.execute("redeem", winner, "host", NOW)).status).toBe(200);
+    for (let i = 0; i < 10; i++) expect((await exchange.execute("redeem", miss(), "host", NOW)).status).toBe(404);
+    const fresh = new Exchange(store, limits, undefined, () => 0);
+    const next = await publish(fresh);
+    const request = { code: next.value.code, request_id: requestId(NOW) };
+    expect((await fresh.execute("redeem", request, "host", NOW)).status).toBe(429);
+    expect((await fresh.execute("redeem", winner, "host", NOW)).status).toBe(200);
+    expect((await fresh.execute("redeem", { ...winner, code: next.value.code }, "host", NOW)).status).toBe(409);
+    expect((await fresh.execute("cancel", { code: value.code, cancel_token: value.cancel_token }, "host", NOW)).status).toBe(204);
+    expect((await fresh.execute("redeem", winner, "host", NOW)).status).toBe(404);
+    const reset = NOW - NOW % TTL_MS + TTL_MS;
+    expect((await fresh.execute("redeem", request, "host", reset)).status).toBe(200);
   });
 
   it("IPv6 sources share one allowance per /64", async () => {
     const { exchange } = setup();
-    const body = { request_id: requestId(NOW), code: "999999" };
-    for (let index = 0; index < 5; index++)
-      expect((await exchange.execute("redeem", body, `2001:db8:1:2::${index + 1}`, NOW)).status).toBe(404);
-    expect((await exchange.execute("redeem", body, "2001:0DB8:0001:0002:ffff:ffff:ffff:ffff", NOW)).status).toBe(429);
-    expect((await exchange.execute("redeem", body, "[2001:db8:1:2::9%eth0]", NOW)).status).toBe(429);
-    expect((await exchange.execute("redeem", body, "2001:db8:1:3::1", NOW)).status).toBe(404);
+    for (let index = 0; index < 10; index++)
+      expect((await exchange.execute("redeem", miss(), `2001:db8:1:2::${index + 1}`, NOW)).status).toBe(404);
+    expect((await exchange.execute("redeem", miss(), "2001:0DB8:0001:0002:ffff:ffff:ffff:ffff", NOW)).status).toBe(429);
+    expect((await exchange.execute("redeem", miss(), "[2001:db8:1:2::9%eth0]", NOW)).status).toBe(429);
+    expect((await exchange.execute("redeem", miss(), "2001:db8:1:3::1", NOW)).status).toBe(404);
   });
 
   it("an IPv4-mapped source shares the IPv4 allowance", async () => {
     const { exchange } = setup();
-    const body = { request_id: requestId(NOW), code: "999999" };
-    for (let index = 0; index < 5; index++) expect((await exchange.execute("redeem", body, "192.0.2.1", NOW)).status).toBe(404);
-    expect((await exchange.execute("redeem", body, "::ffff:192.0.2.1", NOW)).status).toBe(429);
-    expect((await exchange.execute("redeem", body, "::ffff:c000:201", NOW)).status).toBe(429);
-    expect((await exchange.execute("redeem", body, "192.0.2.2", NOW)).status).toBe(404);
+    for (let index = 0; index < 10; index++) expect((await exchange.execute("redeem", miss(), "192.0.2.1", NOW)).status).toBe(404);
+    expect((await exchange.execute("redeem", miss(), "::ffff:192.0.2.1", NOW)).status).toBe(429);
+    expect((await exchange.execute("redeem", miss(), "::ffff:c000:201", NOW)).status).toBe(429);
+    expect((await exchange.execute("redeem", miss(), "192.0.2.2", NOW)).status).toBe(404);
   });
 
   it("source keys keep IPv4 and non-address strings", () => {
@@ -208,32 +243,53 @@ describe.each(["SQLite", "Blob contract"])("shared exchange: %s", backend => {
     expect(sourceKey("64:ff9b::192.0.2.1")).toBe("64:ff9b:0:0::/64");
   });
 
-  it("a spent source does not drain the global budget", async () => {
-    const { exchange } = setup({ ...limits, global: 7 });
-    const body = { request_id: requestId(NOW), code: "999999" };
-    for (let index = 0; index < 5; index++) expect((await exchange.execute("redeem", body, "noisy", NOW)).status).toBe(404);
-    for (let index = 0; index < 20; index++) expect((await exchange.execute("redeem", body, "noisy", NOW)).status).toBe(429);
-    for (let index = 0; index < 2; index++) expect((await exchange.execute("redeem", body, "other", NOW)).status).toBe(404);
-    expect((await exchange.execute("redeem", body, "third", NOW)).status).toBe(429);
+  it("limits concurrent guesses across workers without blocking another address", async () => {
+    const { exchange, store } = setup();
+    const burst = await Promise.all(Array.from({ length: 24 }, () =>
+      new Exchange(store, limits, undefined, () => 0).execute("redeem", miss(), "noisy", NOW)));
+    expect(burst.filter(result => result.status === 404)).toHaveLength(10);
+    expect(burst.filter(result => result.status === 429)).toHaveLength(14);
+    const before = (await store.list()).keys;
+    expect((await exchange.execute("redeem", miss(), "noisy", NOW)).status).toBe(429);
+    expect((await store.list()).keys).toEqual(before);
+    expect((await exchange.execute("redeem", miss(), "other", NOW)).status).toBe(404);
   });
 
-  it("a concurrent burst from one source takes no more global slots than its allowance", async () => {
-    const { exchange } = setup({ ...limits, global: 7 });
-    const body = { request_id: requestId(NOW), code: "999999" };
-    const burst = await Promise.all(Array.from({ length: 20 }, () => exchange.execute("redeem", body, "noisy", NOW)));
-    expect(burst.filter(result => result.status === 404)).toHaveLength(5);
-    expect(burst.filter(result => result.status === 429)).toHaveLength(15);
-    for (let index = 0; index < 2; index++) expect((await exchange.execute("redeem", body, "other", NOW)).status).toBe(404);
-    expect((await exchange.execute("redeem", body, "third", NOW)).status).toBe(429);
+  it("reuses slots as concurrent valid requests complete on a shared network", async () => {
+    const { exchange } = setup();
+    const claims = [];
+    for (let i = 0; i < 20; i++) {
+      const { value } = await publish(exchange);
+      claims.push({ code: value.code, request_id: requestId(NOW) });
+    }
+    const results = await Promise.all(claims.map(body => exchange.execute("redeem", body, "shared", NOW)));
+    expect(results.filter(result => result.status === 200)).toHaveLength(claims.length);
   });
 
-  it("a full window writes no record for a new source", async () => {
-    const { exchange, store } = setup({ ...limits, global: 2 });
-    const body = { request_id: requestId(NOW), code: "999999" };
-    for (const source of ["first", "second"]) expect((await exchange.execute("redeem", body, source, NOW)).status).toBe(404);
-    const before = (await store.list()).keys.length;
-    for (let index = 0; index < 10; index++) expect((await exchange.execute("redeem", body, `late-${index}`, NOW)).status).toBe(429);
-    expect((await store.list()).keys.length).toBe(before);
+  it("does not give a concurrent retry more than one replacement slot", async () => {
+    const { exchange } = setup({ ...limits, misses: 1 });
+    const { value } = await publish(exchange);
+    const claim = { code: value.code, request_id: requestId(NOW) };
+    const results = await Promise.all(Array.from({ length: 12 }, () => exchange.execute("redeem", claim, "shared", NOW)));
+    expect(results.every(result => result.status === 200)).toBe(true);
+    expect((await exchange.execute("redeem", miss(), "shared", NOW)).status).toBe(404);
+    expect((await exchange.execute("redeem", miss(), "shared", NOW)).status).toBe(429);
+  });
+
+  it("recovers a lost release write without charging a successful retry", async () => {
+    const { store, exchange } = setup({ ...limits, misses: 1 });
+    const { value } = await publish(exchange);
+    const request = { code: value.code, request_id: requestId(NOW) };
+    const create = store.create.bind(store);
+    store.create = async (key, record) => {
+      if (key.includes("/released/")) throw new Error("temporary outage");
+      return create(key, record);
+    };
+    await expect(exchange.execute("redeem", request, "client", NOW)).rejects.toThrow("temporary outage");
+    store.create = create;
+    expect((await exchange.execute("redeem", request, "client", NOW)).status).toBe(200);
+    expect((await exchange.execute("redeem", miss(), "client", NOW)).status).toBe(404);
+    expect((await exchange.execute("redeem", miss(), "client", NOW)).status).toBe(429);
   });
 
   it("cleanup preserves reused codes", async () => {
@@ -292,6 +348,22 @@ describe("asynchronous races", () => {
 });
 
 describe("EdgeOne handler", () => {
+  it("handles an EdgeOne wrapper with an already consumed and shadowed body", async () => {
+    const store = blob();
+    const data = { request_id: requestId(), ticket: "opaque" };
+    const request = new Request("https://pair.example/v1/codes", { method: "POST", body: JSON.stringify(data) });
+    const parsed = await request.json();
+    Object.defineProperty(request, "body", { value: parsed });
+    expect((await serve({ request }, store)).status).toBe(201);
+    const large = new Request(request.url, { method: "POST", body: "{}" });
+    await large.text();
+    Object.defineProperty(large, "body", { value: { ...data, ticket: "界".repeat(5000) } });
+    expect((await serve({ request: large }, store)).status).toBe(413);
+    const drained = new Request("https://pair.example/v1/codes", { method: "POST", body: "{}" });
+    await drained.text();
+    expect((await serve({ request: drained }, store)).status).toBe(400);
+  });
+
   it("shared exchange and bounded maintenance", async () => {
     const store = blob();
     const request = new Request("https://pair.example/v1/codes", { method: "POST", body: JSON.stringify({ request_id: requestId(), ticket: "opaque" }) });

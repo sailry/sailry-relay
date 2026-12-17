@@ -32,7 +32,7 @@ export class PairingCodes {
   }
   async alarm(): Promise<void> {
     let cursor: string | undefined;
-    // One active minute is bounded by admission limits. Drain older generations.
+    // Drain older generations, including expired attempt reservations.
     do {
       const result = await cleanup(this.objects, Date.now(), cursor);
       cursor = result.cursor;

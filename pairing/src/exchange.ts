@@ -2,8 +2,8 @@ import { CLOCK_SKEW_MS, TTL_MS, failure, generation, randomCode, randomToken, re
   type Action, type Cancellation, type Publication, type Redemption, type Result } from "./contract";
 import { elect, type Objects, type RecordValue } from "./objects";
 
-export interface Limits { entries: number; publish: number; redeem: number; global: number }
-export const limits: Limits = { entries: 256, publish: 6, redeem: 5, global: 120 };
+export interface Limits { entries: number; misses: number }
+export const limits: Limits = { entries: 256, misses: 10 };
 
 interface Entry { code: string; request: string; ticket: string; cancel: string; expires: number }
 
@@ -27,21 +27,9 @@ export class Exchange {
       if (time > now + CLOCK_SKEW_MS) return failure(400, "invalid_request");
       if (time + TTL_MS <= now) return failure(kind === "publish" ? 410 : 404, "code_unavailable");
     }
-    const prefix = generation(now);
-    const origin = `${prefix}rate/${kind}/${await digest(sourceKey(source))}/`;
-    const allowance = kind === "publish" ? this.budget.publish : this.budget.redeem;
-    const shared = `${prefix}rate/${kind}/global/`;
-    // Slots fill in order, so an occupied last slot means the budget is spent.
-    // Refusing on this read writes no source record once the window is full.
-    if (await this.store.get(`${shared}${this.budget.global - 1}`)) return failure(429, "rate_limited");
-    // The source slot is a conditional write and comes first: one source holds
-    // at most its allowance, so it takes at most that many global slots however
-    // its requests are timed.
-    if (!await this.slot(origin, allowance, now) || !await this.slot(shared, this.budget.global, now))
-      return failure(429, "rate_limited");
     if (kind === "publish") return this.publish(body as Publication, current);
-    if (kind === "redeem") return this.redeem(body as Redemption, current);
-    return this.cancel(body as Cancellation, current());
+    if (kind === "cancel") return this.cancel(body as Cancellation, current());
+    return this.redeem(body as Redemption, source, now, current);
   }
 
   private async publish(body: Publication, now: () => number): Promise<Result> {
@@ -77,20 +65,39 @@ export class Exchange {
     return { status: 201, body: { code: entry.code, cancel_token: entry.cancel, expires_at_ms: entry.expires } };
   }
 
-  private async redeem(body: Redemption, now: () => number): Promise<Result> {
+  private async redeem(body: Redemption, source: string, started: number, now: () => number): Promise<Result> {
+    const claim = `${generation(requestTime(body.request_id))}request/${body.request_id}`;
+    const origin = `${generation(started)}attempts/${await digest(sourceKey(source))}/`;
+    const attempt = await digest(`${body.request_id}/${body.code}`);
+    const receipt = `${origin}receipt/${attempt}`;
+    const [bound, prior] = await Promise.all([this.store.get(claim), this.store.get(receipt)]);
+    // A bound request may only recover its original claim. Check the binding
+    // before looking up any PIN so a retry cannot probe other codes.
+    if (bound && !bound.value.endsWith(`/${body.code}`)) return failure(409, "request_conflict");
+    let release = prior?.value;
+    if (!bound && !release) {
+      release = await this.reserve(origin, attempt, receipt, started);
+      if (!release) {
+        console.warn("Pairing rate limited", { action: "redeem", scope: "source" });
+        return failure(429, "rate_limited");
+      }
+    }
     const found = await this.find(body.code, now());
     if (!found) return failure(404, "code_unavailable");
     const { entry, prefix } = found;
     const publication = await this.store.get(`${prefix}publish/${entry.request}`);
     if (!publication || (JSON.parse(publication.value) as Entry).code !== body.code
       || await this.store.get(`${prefix}cancel/${body.code}`)) return failure(404, "code_unavailable");
-    const claim = `${generation(requestTime(body.request_id))}request/${body.request_id}`;
-    const bound = await elect(this.store, claim, { expires: requestTime(body.request_id) + TTL_MS, value: `${prefix}${body.code}` });
-    if (bound.value !== `${prefix}${body.code}`) return failure(409, "request_conflict");
-    const winner = await elect(this.store, `${prefix}claim/${body.code}`, { expires: entry.expires, value: body.request_id });
-    // Recheck cancellation and expiry after asynchronous arbitration.
-    if (winner.value !== body.request_id || entry.expires <= now()
-      || await this.store.get(`${prefix}cancel/${body.code}`)) return failure(404, "code_unavailable");
+    const binding = bound ?? await elect(this.store, claim, { expires: requestTime(body.request_id) + TTL_MS, value: `${prefix}${body.code}` });
+    if (binding.value !== `${prefix}${body.code}`) return failure(409, "request_conflict");
+    const winnerKey = `${prefix}claim/${body.code}`;
+    const winner = (bound && await this.store.get(winnerKey))
+      ?? await elect(this.store, winnerKey, { expires: entry.expires, value: body.request_id });
+    if (winner.value !== body.request_id || entry.expires <= now()) return failure(404, "code_unavailable");
+    if (release && (!prior || !await this.store.get(release)))
+      await this.store.create(release, { expires: started + TTL_MS, value: "1" });
+    // Recheck cancellation and expiry after the last asynchronous write.
+    if (await this.store.get(`${prefix}cancel/${body.code}`)) return failure(404, "code_unavailable");
     if (entry.expires <= now() || requestTime(body.request_id) + TTL_MS <= now()) return failure(404, "code_unavailable");
     return { status: 200, body: { ticket: entry.ticket, expires_at_ms: entry.expires } };
   }
@@ -116,14 +123,59 @@ export class Exchange {
     return { entry: JSON.parse(record.value) as Entry, prefix };
   }
 
+  // Reserve before inspecting a PIN, including across concurrent workers.
+  // Each slot can be reused after a win by advancing to a new immutable key.
+  // Exact retries share the reservation, changing the PIN needs a new one.
+  private async reserve(prefix: string, attempt: string, receipt: string, now: number): Promise<string | undefined> {
+    const start = parseInt(attempt.slice(0, 8), 16) % this.budget.misses;
+    const expires = now - now % TTL_MS + TTL_MS;
+    for (let offset = 0; offset < this.budget.misses; offset++) {
+      const lane = `${prefix}${(start + offset) % this.budget.misses}/`;
+      const index = await this.firstFree(`${lane}released/`, Number.MAX_SAFE_INTEGER);
+      const key = `${lane}${index}`;
+      let holder = await this.store.get(key);
+      if (!holder && !await this.store.create(key, { expires, value: attempt })) {
+        holder = await this.store.get(key);
+        if (!holder) throw new Error("Attempt reservation is not visible");
+      }
+      if (holder && holder.value !== attempt) continue;
+      // The first choice may have been busy on the original request. Pin its
+      // actual slot, releasing a duplicate if simultaneous retries picked two.
+      const release = `${lane}released/${index}`;
+      if (await this.store.create(receipt, { expires, value: release })) return release;
+      const prior = await this.store.get(receipt);
+      if (!prior) throw new Error("Attempt receipt is not visible");
+      if (prior.value !== release) await this.store.create(release, { expires, value: "1" });
+      return prior.value;
+    }
+    return (await this.store.get(receipt))?.value;
+  }
+
   private async slot(prefix: string, maximum: number, now: number): Promise<boolean> {
-    const expires = (Math.floor(now / TTL_MS) + 1) * TTL_MS;
-    for (let index = 0; index < maximum; index++) {
-      // Reads avoid unnecessary conditional-write failures on occupied slots.
-      const key = `${prefix}${index}`;
-      if (!await this.store.get(key) && await this.store.create(key, { expires, value: "1" })) return true;
+    const expires = now - now % TTL_MS + TTL_MS;
+    let index = await this.firstFree(prefix, maximum);
+    while (index < maximum) {
+      if (await this.store.create(`${prefix}${index}`, { expires, value: "1" })) return true;
+      index++;
     }
     return false;
+  }
+
+  private async firstFree(prefix: string, bound: number): Promise<number> {
+    // Occupied slots form an immutable prefix. Search for its end without
+    // making a remote read per previous request in a busy minute.
+    if (!await this.store.get(`${prefix}0`)) return 0;
+    let low = 0, high = 1;
+    while (high < bound && await this.store.get(`${prefix}${high}`)) {
+      low = high;
+      high = Math.min(bound, high * 2);
+    }
+    while (low + 1 < high) {
+      const mid = low + Math.floor((high - low) / 2);
+      if (await this.store.get(`${prefix}${mid}`)) low = mid;
+      else high = mid;
+    }
+    return high;
   }
 }
 
